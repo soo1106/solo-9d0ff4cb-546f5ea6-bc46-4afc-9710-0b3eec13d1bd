@@ -14,6 +14,10 @@ Responsibilities
   still open (never stale snapshots).
 * Send every push with a monotonically increasing generation; nodes reject
   older generations, so a delayed old update cannot clobber newer records.
+* Support replacing one authoritative node: pre-sync an empty spare while the
+  current pair keeps serving, then commit only when the spare's *live DNS
+  answers* match the TXT set required by every open order.  A failed commit
+  leaves the current pair active so the operator can retry after recovery.
 """
 
 from __future__ import annotations
@@ -113,8 +117,47 @@ class NodeInfo(BaseModel):
     api_url: str
     dns: str
     healthy: bool
+    active: bool = True
+    role: str = "active"  # active | spare | idle | retired
     last_error: Optional[str] = None
     pushes: List[NodePushStatus] = Field(default_factory=list)
+
+
+class ReplacementIn(BaseModel):
+    spare_node: str = Field(default="ns3", description="idle node that will receive the pre-synced TXT records")
+    replace_node: str = Field(default="ns2", description="currently active node to be replaced")
+
+
+class SpareNameCheck(BaseModel):
+    name: str
+    required: List[str]
+    actual: List[str]
+    ok: bool
+    error: Optional[str] = None
+    detail: str
+
+
+class ReplacementStatus(BaseModel):
+    phase: str  # idle | presyncing | committed
+    spare_node: Optional[str] = None
+    replace_node: Optional[str] = None
+    active_nodes: List[str] = Field(default_factory=list)
+    in_sync: bool = False
+    checked_at: Optional[float] = None
+    detail: str = ""
+    mismatches: List[str] = Field(default_factory=list)
+    names: List[SpareNameCheck] = Field(default_factory=list)
+    started_at: Optional[float] = None
+    committed_at: Optional[float] = None
+    last_sync: Optional[Dict] = None
+
+
+class SpareNotReady(Exception):
+    """Commit refused because the spare's live DNS does not match open orders."""
+
+    def __init__(self, status: ReplacementStatus) -> None:
+        super().__init__(status.detail)
+        self.status = status
 
 
 # --------------------------------------------------------------------------
@@ -138,6 +181,8 @@ class NodeState:
     dns_host: str
     dns_port: int
     healthy: bool = True
+    active: bool = True
+    role: str = "active"  # active | spare | idle | retired
     last_error: Optional[str] = None
     # name -> (confirmed_values, confirmed_generation)
     confirmed: Dict[str, Tuple[List[str], int]] = field(default_factory=dict)
@@ -156,6 +201,7 @@ class Planner:
         dns_timeout: float = 1.5,
     ) -> None:
         self.nodes = {n.node_id: n for n in nodes}
+        self._initial_active = [n.node_id for n in nodes if n.active]
         self.ttl = ttl
         self.mode = mode
         self.default_mode = mode
@@ -174,6 +220,28 @@ class Planner:
         # names with a desired state not yet successfully confirmed by node
         self._pending_timer: Optional[threading.Timer] = None
         self._publish_events: List[Dict] = []
+        # Spare pre-sync / node replacement bookkeeping.  Changed by the
+        # replace API; ``_pending_resync`` makes the next publish cover every
+        # desired name so a commit can clear records the spare never saw.
+        self._spare_id: Optional[str] = None
+        self._replace_id: Optional[str] = None
+        self._spare_phase: str = "idle"  # idle | presyncing | committed
+        self._spare_sync: Optional[Dict] = None
+        self._spare_checks: List[Dict] = []
+        self._spare_sync_error: Optional[str] = None
+        # Monotonic per-name generations used only for spare pushes.  Keeping
+        # them separate from ``name_generation`` (which the active pair
+        # confirms against) avoids making the active pair look perpetually
+        # stale.  At commit time name_generation absorbs the spare's values.
+        self._spare_gen: Dict[str, int] = {}
+        self._spare_started_at: Optional[float] = None
+        self._spare_committed_at: Optional[float] = None
+        self._pending_resync = False
+
+    @property
+    def active_nodes(self) -> List[NodeState]:
+        """The nodes currently in the authoritative pair."""
+        return [n for n in self.nodes.values() if n.active]
 
     # -- desired state -----------------------------------------------------
     def _recompute_desired(self) -> List[str]:
@@ -229,11 +297,13 @@ class Planner:
 
     def _names_to_publish(self, only: Optional[List[str]] = None) -> List[str]:
         names = set()
+        resync = self._pending_resync
         for name, values in self.desired.items():
-            for node in self.nodes.values():
+            for node in self.active_nodes:
                 confirmed_values, confirmed_gen = node.confirmed.get(name, ([], -1))
                 if (
-                    sorted(confirmed_values) != sorted(values)
+                    resync
+                    or sorted(confirmed_values) != sorted(values)
                     or confirmed_gen != self.name_generation.get(name, -1)
                 ):
                     names.add(name)
@@ -243,16 +313,18 @@ class Planner:
         return sorted(names)
 
     def publish(self, only: Optional[List[str]] = None) -> Dict[str, Dict]:
-        """Push pending desired names to both nodes; return per-node results.
+        """Push pending desired names to the active pair; return per-node results.
 
         Uses the current desired state, not a captured batch, so retries after
         closes/failures never resurrect withdrawn values.
         """
         with self._lock:
+            self._pending_resync = False
             if not self.nodes:
                 return {}
             names = self._names_to_publish(only)
             results: Dict[str, Dict] = {}
+            active = self.active_nodes
             for name in names:
                 values = self.desired.get(name, [])
                 gen = self.name_generation[name]
@@ -261,7 +333,8 @@ class Planner:
                     "generation": gen,
                     "nodes": {},
                 }
-                for node_id, node in self.nodes.items():
+                for node in active:
+                    node_id = node.node_id
                     outcome = self._push(node, name, values, gen)
                     results[name]["nodes"][node_id] = outcome
                     if outcome["ok"]:
@@ -305,9 +378,16 @@ class Planner:
                     names,
                     {n: self.name_generation[n] for n in names},
                 )
+            # Keep an in-progress spare warm: orders created/closed while the
+            # pre-sync runs must also reach the spare.  The spare is not part
+            # of the active pair, so this does not affect readiness.
+            if self._spare_phase == "presyncing":
+                self._presync_spare()
             return results
 
-    def _push(self, node: NodeState, name: str, values: List[str], gen: int) -> Dict:
+    def _push(
+        self, node: NodeState, name: str, values: List[str], gen: int
+    ) -> Dict:
         payload = {"name": name, "values": values, "ttl": self.ttl, "generation": gen}
         try:
             r = httpx.post(f"{node.api_url}/zone", json=payload, timeout=self.push_timeout)
@@ -320,11 +400,13 @@ class Planner:
                 status = str(body.get("status", "applied"))
                 # 202/deferred means accepted but not yet visible: not confirmed.
                 ok = r.status_code == 200 and status in ("applied", "noop")
-                return {
-                    "ok": ok,
-                    "status": status,
-                    "error": None if ok else f"deferred (HTTP {r.status_code})",
-                }
+                if ok:
+                    return {"ok": True, "status": status, "error": None}
+                if r.status_code == 202 or status == "deferred":
+                    error = f"deferred (HTTP {r.status_code})"
+                else:
+                    error = f"status={status} (HTTP {r.status_code})"
+                return {"ok": False, "status": status, "error": error}
             return {
                 "ok": False,
                 "status": str(body.get("status", "failed")),
@@ -365,7 +447,10 @@ class Planner:
             # true.
             status = order.status
             name, value = order.name, order.value
-            obs = {nid: self.query_node(n, name) for nid, n in self.nodes.items()}
+            # Only the nodes currently in the authoritative pair matter: a
+            # replacement commit swaps that pair atomically.
+            active = self.active_nodes
+            obs = {n.node_id: self.query_node(n, name) for n in active}
             missing = [nid for nid, o in obs.items() if value not in o.values]
             # DNS is the source of truth: if a node serves exactly the desired
             # set, treat the push as confirmed without resending.
@@ -452,22 +537,354 @@ class Planner:
             return order
 
     def retry(self) -> Dict[str, Dict]:
-        """Re-publish whatever currently open orders need, to every node.
+        """Re-publish whatever currently open orders need, to every active node.
 
         Content comes from the live open-order set, so a retry after a close
         cannot resurrect a withdrawn value.  A fresh, higher generation is
         used so nodes accept it; reusing an older generation would be
         rejected as stale.  Pushing both nodes is cheap and lets the healthy
-        node re-confirm too.
+        node re-confirm too.  An in-progress spare pre-sync is refreshed as
+        well, so the operator can recover the spare and retry the commit.
         """
         with self._lock:
             self._recompute_desired()
             self.generation += 1
             for name in self.desired:
                 self.name_generation[name] = self.generation
+            self._pending_resync = True
+            if self._spare_id:
+                # Keep every generation at or above the spare's per-name
+                # counters, so a retirement switch cannot make the remaining
+                # active node reject a newer publish as stale.
+                self.generation = max(self.generation, max(self._spare_gen.values(), default=0))
+                for name in self.desired:
+                    self.name_generation[name] = self.generation
             for node in self.nodes.values():
                 node.confirmed.clear()
-            return self.publish([])
+            results = self.publish([])
+            return results
+
+    # -- spare pre-sync / replacement --------------------------------------
+    def _presync_spare(self) -> Dict:
+        """Push the current desired zones to the spare.
+
+        Every publish to the spare carries a fresh, monotonically increasing
+        generation, so a delayed old pre-sync update loses to a newer one
+        (and to the withdrawal a later close produces) exactly like on the
+        active pair.
+        """
+        spare = self.nodes.get(self._spare_id) if self._spare_id else None
+        summary: Dict = {"at": time.time(), "nodes": {}, "names": []}
+        if spare is None:
+            # Aborting (or never starting) a pre-sync leaves nothing to mirror.
+            return summary
+        self._pending_resync = False
+        self._spare_sync_error = None
+        for name, values in self.desired.items():
+            gen = self._spare_gen.get(name, 0) + 1
+            self._spare_gen[name] = gen
+            # Pushing the withdraw marker (empty values) is intentional: it
+            # clears a record the active pair already dropped.
+            outcome = self._push(spare, name, values, gen)
+            summary["nodes"][name] = outcome
+            summary["names"].append(name)
+            if outcome["ok"]:
+                spare.confirmed[name] = (list(values), gen)
+                spare.healthy = True
+                spare.last_error = None
+            else:
+                self._spare_sync_error = f"{name}: {outcome['error']}"
+                spare.healthy = False
+                spare.last_error = outcome["error"]
+            spare.last_push[name] = {
+                "desired": list(values),
+                "generation": gen,
+                "confirmed_generation": spare.confirmed.get(name, ([], -1))[1],
+                "confirmed_values": list(spare.confirmed.get(name, ([], -1))[0]),
+                "last_error": outcome["error"],
+                "last_status": outcome["status"],
+                "last_at": time.time(),
+            }
+        self._spare_sync = summary
+        return summary
+
+    def _check_spare(self) -> ReplacementStatus:
+        """Compare the spare's live DNS answers with what open orders need."""
+        spare = self.nodes.get(self._spare_id) if self._spare_id else None
+        if spare is None:
+            return self._replacement_status(
+                in_sync=False, detail="no spare node is selected",
+                mismatches=["no spare node is selected"],
+            )
+        if self._spare_phase == "committed":
+            # After the swap the spare is one of the active nodes; verify the
+            # whole new pair, not just the spare.
+            return self._spare_committed_status()
+        required: Dict[str, List[str]] = {}
+        for order in self.orders.values():
+            if order.status == "open":
+                required.setdefault(order.name, []).append(order.value)
+        # Every name the planner knows about must be checked, including names
+        # whose last order closed: the spare must not keep serving a value the
+        # active pair has already withdrawn.
+        names = sorted(set(required) | set(self.desired))
+        checks: List[SpareNameCheck] = []
+        mismatches: List[str] = []
+        for name in names:
+            want = sorted(set(required.get(name, [])))
+            obs = self.query_node(spare, name)
+            actual = sorted(obs.values)
+            ok = obs.error is None and actual == want
+            if ok:
+                detail = "matches open-order TXT set"
+            elif obs.error:
+                detail = f"unreachable ({obs.error})"
+            elif not actual:
+                detail = "no TXT record"
+            elif not want:
+                detail = "serves values no open order needs"
+            else:
+                detail = "serves a different TXT set"
+            if not ok:
+                mismatches.append(f"{name}: want {want}, spare serves {actual!r}")
+            checks.append(
+                SpareNameCheck(
+                    name=name,
+                    required=want,
+                    actual=actual,
+                    ok=ok,
+                    error=obs.error,
+                    detail=detail,
+                )
+            )
+        in_sync = not mismatches
+        if not checks:
+            detail = "no TXT names required by open orders; spare is ready"
+            # An empty zone trivially matches an empty requirement set.
+            in_sync = spare.healthy and self._spare_sync_error is None
+        elif mismatches:
+            detail = "spare is not ready: " + "; ".join(mismatches)
+        else:
+            detail = "spare serves exactly the TXT set required by open orders"
+        return self._replacement_status(
+            in_sync=in_sync,
+            detail=detail,
+            mismatches=mismatches,
+            checks=checks,
+        )
+
+    def _spare_committed_status(self) -> ReplacementStatus:
+        """Post-commit status: verify every *active* node's live answers."""
+        names = sorted(
+            {o.name for o in self.orders.values() if o.status == "open"}
+            | set(self.desired)
+        )
+        checks: List[SpareNameCheck] = []
+        mismatches: List[str] = []
+        for name in names:
+            want = sorted(
+                {
+                    o.value
+                    for o in self.orders.values()
+                    if o.status == "open" and o.name == name
+                }
+            )
+            errors: List[str] = []
+            seen: Dict[str, List[str]] = {}
+            for node in self.active_nodes:
+                obs = self.query_node(node, name)
+                seen[node.node_id] = sorted(obs.values)
+                if obs.error is not None:
+                    errors.append(f"{node.node_id} unreachable ({obs.error})")
+                elif seen[node.node_id] != want:
+                    errors.append(f"{node.node_id} serves {seen[node.node_id]!r}")
+            actual = sorted({v for vals in seen.values() for v in vals})
+            ok = not errors
+            if not ok:
+                mismatches.append(
+                    f"{name}: want {want}; " + ", ".join(errors)
+                )
+            checks.append(
+                SpareNameCheck(
+                    name=name,
+                    required=want,
+                    actual=actual,
+                    ok=ok,
+                    detail="new pair matches open-order TXT set"
+                    if ok
+                    else "; ".join(errors),
+                )
+            )
+        detail = (
+            "replacement committed; the new pair serves the open-order TXT set"
+            if not mismatches
+            else "replacement committed but the new pair is not in sync: "
+            + "; ".join(mismatches)
+        )
+        return self._replacement_status(
+            in_sync=not mismatches, detail=detail,
+            mismatches=mismatches, checks=checks,
+        )
+
+    def _replacement_status(
+        self,
+        in_sync: bool = False,
+        detail: str = "",
+        mismatches: Optional[List[str]] = None,
+        checks: Optional[List[Dict]] = None,
+    ) -> ReplacementStatus:
+        return ReplacementStatus(
+            phase=self._spare_phase,
+            spare_node=self._spare_id,
+            replace_node=self._replace_id,
+            active_nodes=[n.node_id for n in self.active_nodes],
+            in_sync=in_sync,
+            checked_at=time.time() if checks is not None else None,
+            detail=detail or self._spare_sync_error or "",
+            mismatches=mismatches or [],
+            names=checks or self._spare_checks,
+            started_at=self._spare_started_at,
+            committed_at=self._spare_committed_at,
+            last_sync=self._spare_sync,
+        )
+
+    def presync(self, spare_node: str, replace_node: str) -> ReplacementStatus:
+        """Start (or continue) syncing TXT records to an idle spare.
+
+        Registration, closing and readiness keep working on the current pair
+        throughout; each change is mirrored to the spare.
+        """
+        with self._lock:
+            spare = self.nodes.get(spare_node)
+            if spare is None:
+                raise KeyError(spare_node)
+            target = self.nodes.get(replace_node)
+            if target is None:
+                raise KeyError(replace_node)
+            if self._spare_phase == "committed":
+                raise ValueError(
+                    f"{self._replace_id} has already been replaced by "
+                    f"{self._spare_id}; the spare slot is now occupied"
+                )
+            if spare.active:
+                raise ValueError(
+                    f"node {spare_node} is already active; pre-sync needs an "
+                    "idle spare"
+                )
+            if spare.role == "retired":
+                raise ValueError(f"node {spare_node} is retired, not an idle spare")
+            if replace_node == spare_node:
+                raise ValueError("spare and replacement target must differ")
+            if not target.active:
+                raise ValueError(f"node {replace_node} is not in the active pair")
+            if self._spare_phase == "presyncing":
+                if self._spare_id != spare_node or self._replace_id != replace_node:
+                    raise ValueError(
+                        f"a pre-sync is already in progress: {self._replace_id} -> "
+                        f"{self._spare_id}; finish or abort it first"
+                    )
+            else:
+                # Mark the spare before touching the desired state so every
+                # push issued from here on is mirrored to it.
+                spare.role = "spare"
+                self._spare_id = spare_node
+                self._replace_id = replace_node
+                self._spare_phase = "presyncing"
+                self._spare_started_at = time.time()
+                self._spare_checks = []
+            self._recompute_desired()
+            self._presync_spare()
+        return self._check_spare()
+
+    def sync_spare(self) -> ReplacementStatus:
+        """Manually re-push the desired zones to the spare and re-check it."""
+        with self._lock:
+            if self._spare_phase != "presyncing":
+                raise ValueError("no pre-sync in progress")
+            self._recompute_desired()
+            self._presync_spare()
+        return self._check_spare()
+
+    def abort_replacement(self) -> ReplacementStatus:
+        """Give up on the pre-sync; the spare goes back to idle."""
+        with self._lock:
+            if self._spare_phase == "committed":
+                raise ValueError("replacement already committed")
+            spare = self.nodes.get(self._spare_id) if self._spare_id else None
+            if spare is not None:
+                spare.role = "idle"
+                spare.confirmed.clear()
+                spare.last_push.clear()
+                spare.healthy = True
+                spare.last_error = None
+            self._spare_id = None
+            self._replace_id = None
+            self._spare_phase = "idle"
+            self._spare_sync = None
+            self._spare_checks = []
+            self._spare_sync_error = None
+            # Do not clear ``_spare_gen``: the spare's node keeps per-name
+            # generation stamps across an abort, so a later pre-sync must send
+            # strictly newer generations or its pushes would be rejected.
+        return self._replacement_status(
+            in_sync=False, detail="no replacement in progress"
+        )
+
+    def commit_replacement(self) -> ReplacementStatus:
+        """Swap the spare in, but only if its live DNS matches open orders."""
+        with self._lock:
+            if self._spare_phase == "committed":
+                raise ValueError("replacement already committed")
+            if self._spare_phase != "presyncing":
+                raise ValueError("no pre-sync in progress; call /replace/presync first")
+            # Re-push first: open orders may have changed since the last sync.
+            self._recompute_desired()
+            self._presync_spare()
+            status = self._check_spare()
+            self._spare_checks = [c.model_dump() for c in status.names]
+            if not status.in_sync:
+                # Keep the original pair untouched so retry can still succeed.
+                raise SpareNotReady(status)
+            # The spare is ready.  Vote it into the active pair *first* and
+            # instruct the next publish to cover every name, so the swap
+            # itself brings the retired node's values up to the spare's
+            # generations (the old pair and the spare used independent
+            # counters).
+            spare = self.nodes[self._spare_id]
+            target = self.nodes[self._replace_id]
+            spare.active = True
+            spare.role = "active"
+            target.active = False
+            target.role = "retired"
+            target.confirmed.clear()
+            target.last_push.clear()
+            target.healthy = True
+            target.last_error = None
+            # Absorb the spare's independent generation counter: every new
+            # generation must be greater than anything either pair has seen.
+            if self._spare_gen:
+                self.generation = max(self.generation, max(self._spare_gen.values()))
+            for name, values in self.desired.items():
+                self.generation += 1
+                self.name_generation[name] = self.generation
+                self._spare_gen[name] = self.generation
+            self._pending_resync = True
+            self._spare_phase = "committed"
+            self._spare_committed_at = time.time()
+            # Push the full desired state to the new pair so confirmation and
+            # the publish event log agree with the live zones.  If a pre-sync
+            # push to the spare was deferred it may land later, but its generation
+            # is now lower than the pair's, so the node rejects it as stale.
+            self.publish([])
+        return self._check_spare()
+
+    def replacement_status(self) -> ReplacementStatus:
+        with self._lock:
+            if self._spare_phase == "idle":
+                return self._replacement_status(
+                    in_sync=False, detail="no replacement in progress"
+                )
+            return self._check_spare()
 
     def set_mode(self, mode: str, coalesce_ms: int) -> None:
         with self._lock:
@@ -514,6 +931,8 @@ class Planner:
                         api_url=n.api_url,
                         dns=f"{n.dns_host}:{n.dns_port}",
                         healthy=n.healthy,
+                        active=n.active,
+                        role=n.role,
                         last_error=n.last_error,
                         pushes=pushes,
                     )
@@ -523,6 +942,13 @@ class Planner:
                 "coalesce_ms": self.coalesce_ms,
                 "ttl": self.ttl,
                 "generation": self.generation,
+                "active_nodes": [n.node_id for n in self.active_nodes],
+                "spare": {
+                    "phase": self._spare_phase,
+                    "node": self._spare_id,
+                    "replaces": self._replace_id,
+                    "last_sync": self._spare_sync,
+                },
                 "desired": {
                     name: {"values": vals, "generation": self.name_generation[name]}
                     for name, vals in self.desired.items()
@@ -550,11 +976,19 @@ def build_planner_from_env() -> Planner:
             dns_port=int(port or "53"),
         )
 
+    nodes = [
+        node_state(1, "http://127.0.0.1:8053", "127.0.0.1:5301"),
+        node_state(2, "http://127.0.0.1:8054", "127.0.0.1:5302"),
+    ]
+    # An optional third node starts idle and is used as the replacement spare.
+    if os.environ.get("NODE3_API"):
+        spare = node_state(3, "http://127.0.0.1:8055", "127.0.0.1:5303")
+        spare.active = False
+        spare.role = "idle"
+        nodes.append(spare)
+
     return Planner(
-        nodes=[
-            node_state(1, "http://127.0.0.1:8053", "127.0.0.1:5301"),
-            node_state(2, "http://127.0.0.1:8054", "127.0.0.1:5302"),
-        ],
+        nodes=nodes,
         ttl=int(os.environ.get("ZONE_TTL", "300")),
         mode=os.environ.get("PUBLISH_MODE", "immediate"),
         coalesce_ms=int(os.environ.get("COALESCE_MS", "250")),
@@ -634,13 +1068,58 @@ def build_app(planner: Planner) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"unknown node {node}")
         results = planner.retry()
         # ``node`` is accepted for callers that want to report which node
-        # they are healing; reconciliation always targets both nodes so the
-        # pair converges.
+        # they are healing; reconciliation always targets the active pair so
+        # the pair converges.
         return {
             "retried": results,
             "healed_node": node,
             "state": planner.state_view(),
         }
+
+    # -- authoritative node replacement ------------------------------------
+    @app.post("/replace/presync", response_model=ReplacementStatus)
+    def replace_presync(body: ReplacementIn):
+        try:
+            return planner.presync(body.spare_node, body.replace_node)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=f"unknown node {exc.args[0]}")
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+    @app.post("/replace/sync", response_model=ReplacementStatus)
+    def replace_sync():
+        try:
+            return planner.sync_spare()
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+    @app.get("/replace/status", response_model=ReplacementStatus)
+    def replace_status():
+        return planner.replacement_status()
+
+    @app.post(
+        "/replace/commit",
+        response_model=ReplacementStatus,
+        responses={409: {"model": ReplacementStatus}},
+    )
+    def replace_commit():
+        try:
+            return planner.commit_replacement()
+        except SpareNotReady as exc:
+            from fastapi.responses import JSONResponse
+
+            return JSONResponse(
+                status_code=409, content=exc.status.model_dump()
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+    @app.post("/replace/abort", response_model=ReplacementStatus)
+    def replace_abort():
+        try:
+            return planner.abort_replacement()
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
 
     @app.post("/publish")
     def publish():
@@ -670,6 +1149,22 @@ def build_app(planner: Planner) -> FastAPI:
                 node.last_push.clear()
                 node.healthy = True
                 node.last_error = None
+            # Forget replacement bookkeeping and restore the original pair:
+            # the two nodes the planner was constructed with become active and
+            # any additional spare goes back to idle.
+            planner._spare_id = None
+            planner._replace_id = None
+            planner._spare_phase = "idle"
+            planner._spare_sync = None
+            planner._spare_checks = []
+            planner._spare_sync_error = None
+            planner._spare_gen.clear()
+            planner._spare_started_at = None
+            planner._spare_committed_at = None
+            planner._pending_resync = False
+            for node in planner.nodes.values():
+                node.active = node.node_id in planner._initial_active
+                node.role = "active" if node.active else "idle"
         return {"ok": True, "state": planner.state_view()}
 
     @app.get("/state")

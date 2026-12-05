@@ -1,8 +1,9 @@
 """Test fixtures: real DNS nodes + real planner, wired over real sockets.
 
-Each test spins up two dnslib/uvicorn DNS nodes and one planner.  The planner
-talks to the nodes over HTTP and DNS exactly as it would in Docker, so the
-tests exercise the same code paths as the compose demo.
+Each test spins up DNS nodes and one planner.  The planner talks to the nodes
+over HTTP and DNS exactly as it would in Docker, so the tests exercise the same
+code paths as the compose demo.  The default rig has two active nodes and an
+idle third node that can be pre-synced and swapped in.
 """
 
 from __future__ import annotations
@@ -47,8 +48,9 @@ class UvicornInThread:
 
 
 class NodeRig:
-    def __init__(self, node_id: str) -> None:
+    def __init__(self, node_id: str, address: str = "127.0.0.1") -> None:
         self.node_id = node_id
+        self.address = address
         self.dns_port = free_port()
         self.api_port = free_port()
         self.store = dns_node.ZoneStore(node_id)
@@ -56,20 +58,21 @@ class NodeRig:
         self.dns_servers = [
             dns_node.DNSServer(
                 dns_node.ZoneResolver(self.store),
-                address="127.0.0.1",
+                address=address,
                 port=self.dns_port,
                 tcp=False,
                 logger=dns_node.DNSLogger(log="-request,-reply,-truncated,-error"),
             ),
             dns_node.DNSServer(
                 dns_node.ZoneResolver(self.store),
-                address="127.0.0.1",
+                address=address,
                 port=self.dns_port,
                 tcp=True,
                 logger=dns_node.DNSLogger(log="-request,-reply,-truncated,-error"),
             ),
         ]
         self._uv: UvicornInThread | None = None
+        self.stopped = False
 
     def __enter__(self):
         for s in self.dns_servers:
@@ -79,8 +82,15 @@ class NodeRig:
         return self
 
     def __exit__(self, *exc):
+        self.stop()
+
+    def stop(self) -> None:
+        """Stop this node completely: DNS sockets and control-plane server."""
+        if self.stopped:
+            return
+        self.stopped = True
         if self._uv:
-            self._uv.__exit__(*exc)
+            self._uv.__exit__(None, None, None)
         for s in self.dns_servers:
             try:
                 s.stop()
@@ -95,7 +105,7 @@ class NodeRig:
         return NodeState(
             node_id=self.node_id,
             api_url=self.api_url,
-            dns_host="127.0.0.1",
+            dns_host=self.address,
             dns_port=self.dns_port,
         )
 
@@ -108,10 +118,14 @@ class NodeRig:
 
 @pytest.fixture()
 def rig() -> Iterator[dict]:
-    ns1, ns2 = NodeRig("ns1"), NodeRig("ns2")
-    with ns1, ns2:
+    nodes = [NodeRig("ns1"), NodeRig("ns2"), NodeRig("ns3")]
+    with nodes[0], nodes[1], nodes[2]:
+        ns1, ns2, ns3 = nodes
+        states = [ns1.state(), ns2.state(), ns3.state()]
+        states[2].active = False
+        states[2].role = "idle"
         planner = Planner(
-            nodes=[ns1.state(), ns2.state()],
+            nodes=states,
             ttl=300,
             mode="immediate",
             coalesce_ms=300,
@@ -120,12 +134,13 @@ def rig() -> Iterator[dict]:
         )
         planner_app = build_planner_app(planner)
         with TestClient(planner_app) as client:
-            # sanity: planner can reach both nodes
-            assert httpx.get(f"{ns1.api_url}/health", timeout=2).json()["ok"]
-            assert httpx.get(f"{ns2.api_url}/health", timeout=2).json()["ok"]
+            # sanity: planner can reach every node
+            for node in nodes:
+                assert httpx.get(f"{node.api_url}/health", timeout=2).json()["ok"]
             yield {
                 "ns1": ns1,
                 "ns2": ns2,
+                "ns3": ns3,
                 "planner": planner,
                 "client": client,
             }

@@ -31,6 +31,24 @@ services:
       timeout: 3s
       retries: 10
 
+  # Idle third authoritative node.  It stays out of the serving pair until
+  # the planner pre-syncs it and commits the replacement of ns2.
+  ns3:
+    build: .
+    command: ["python", "-m", "app.dns_node", "--node", "ns3", "--dns-port", "53", "--api-port", "8055"]
+    environment:
+      NODE_NAME: ns3
+      ZONE_TTL: "300"
+    ports:
+      - "5303:53/udp"
+      - "5303:53/tcp"
+      - "8055:8055"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8055/health', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
   planner:
     build: .
     command: ["python", "-m", "app.planner"]
@@ -41,6 +59,9 @@ services:
       NODE2_ID: ns2
       NODE2_API: http://ns2:8054
       NODE2_DNS: ns2:53
+      NODE3_ID: ns3
+      NODE3_API: http://ns3:8055
+      NODE3_DNS: ns3:53
       ZONE_TTL: "300"
       PUBLISH_MODE: immediate
       COALESCE_MS: "250"
@@ -50,6 +71,8 @@ services:
       ns1:
         condition: service_healthy
       ns2:
+        condition: service_healthy
+      ns3:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
